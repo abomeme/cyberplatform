@@ -72,6 +72,17 @@ export default function AdminPanel({ currentRole, onChangeRole, userPoints }: Ad
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
   
+  // Supabase Cloud Integration States
+  const [supabaseStatus, setSupabaseStatus] = useState<{
+    isConfigured: boolean;
+    isConnected: boolean;
+    tablesCreated: boolean;
+    error: string | null;
+    setupSql: string;
+  } | null>(null);
+  const [isLoadingSupabase, setIsLoadingSupabase] = useState(false);
+  const [copiedSql, setCopiedSql] = useState(false);
+
   // Simulated State for RBAC Interactive Views
   const [selectedRoleForMatrix, setSelectedRoleForMatrix] = useState<UserRole>((currentRole || 'Student') as UserRole);
 
@@ -130,6 +141,19 @@ export default function AdminPanel({ currentRole, onChangeRole, userPoints }: Ad
     { containerId: 'dck-nmap-ftp-3', port: 8021, cpu: '4.8%', ram: '42MB', status: 'Running', labId: 'lab-m5-l1' },
   ]);
 
+  const fetchSupabaseStatus = async () => {
+    setIsLoadingSupabase(true);
+    try {
+      const response = await fetch('/api/supabase/status');
+      const data = await response.json();
+      setSupabaseStatus(data);
+    } catch (err) {
+      console.error('Error fetching Supabase status:', err);
+    } finally {
+      setIsLoadingSupabase(false);
+    }
+  };
+
   const fetchAuditLogs = async () => {
     setIsLoadingLogs(true);
     try {
@@ -145,6 +169,9 @@ export default function AdminPanel({ currentRole, onChangeRole, userPoints }: Ad
 
   useEffect(() => {
     fetchAuditLogs();
+    if (['Administrator', 'Super Administrator'].includes(currentRole)) {
+      fetchSupabaseStatus();
+    }
   }, [currentRole, userPoints]);
 
   const rolesList: { value: UserRole; label: string; labelEn: string }[] = [
@@ -396,6 +423,133 @@ export default function AdminPanel({ currentRole, onChangeRole, userPoints }: Ad
                 <p className="text-[10px] text-slate-500 leading-normal italic">
                   تحذير: إعادة توليد المفتاح الأساسي يتطلب إعادة تشفير كلمات مرور المستخدمين المخزنة بقاعدة البيانات لتفادي فقدان القدرة على تسجيل الدخول.
                 </p>
+              </div>
+
+              {/* Supabase Cloud Connection & Sync Center */}
+              <div className="border-t border-slate-800 pt-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h5 className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
+                    <Database className="w-4 h-4 text-emerald-400 animate-pulse" />
+                    <span>مركز الربط والمزامنة السحابية مع Supabase</span>
+                  </h5>
+                  <button
+                    onClick={fetchSupabaseStatus}
+                    disabled={isLoadingSupabase}
+                    className="p-1.5 bg-slate-950 hover:bg-slate-850 border border-slate-800 rounded text-slate-300 hover:text-emerald-400 disabled:opacity-50 transition-colors cursor-pointer flex items-center gap-1 text-[10px]"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${isLoadingSupabase ? 'animate-spin' : ''}`} />
+                    <span>تحديث الحالة</span>
+                  </button>
+                </div>
+
+                {isLoadingSupabase && !supabaseStatus ? (
+                  <div className="text-center py-4 text-slate-500 text-xs animate-pulse">
+                    جاري فحص اتصال بوابة سوبابيز السحابية...
+                  </div>
+                ) : supabaseStatus ? (
+                  <div className="space-y-4">
+                    {/* Status Grid */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      {/* Config Status */}
+                      <div className={`p-3 rounded-lg border text-right ${
+                        supabaseStatus.isConfigured 
+                          ? 'bg-emerald-950/20 border-emerald-500/20 text-emerald-400' 
+                          : 'bg-amber-950/20 border-amber-500/20 text-amber-400'
+                      }`}>
+                        <span className="text-[9px] uppercase font-mono block text-slate-400">ملف الإعدادات .env</span>
+                        <span className="text-xs font-bold block mt-1">
+                          {supabaseStatus.isConfigured ? '✅ مفاتيح الربط معرّفة' : '⚠️ بانتظار إدخال المفاتيح'}
+                        </span>
+                      </div>
+
+                      {/* Connection Status */}
+                      <div className={`p-3 rounded-lg border text-right ${
+                        supabaseStatus.isConnected 
+                          ? 'bg-emerald-950/20 border-emerald-500/20 text-emerald-400' 
+                          : 'bg-rose-950/20 border-rose-500/20 text-rose-400'
+                      }`}>
+                        <span className="text-[9px] uppercase font-mono block text-slate-400">حالة الاتصال بالخادم</span>
+                        <span className="text-xs font-bold block mt-1">
+                          {supabaseStatus.isConnected ? '⚡ متصل بالشبكة سحابياً' : '❌ غير متصل'}
+                        </span>
+                      </div>
+
+                      {/* Schema/Tables Status */}
+                      <div className={`p-3 rounded-lg border text-right ${
+                        supabaseStatus.tablesCreated 
+                          ? 'bg-emerald-950/20 border-emerald-500/20 text-emerald-400' 
+                          : 'bg-amber-950/20 border-amber-500/20 text-amber-400'
+                      }`}>
+                        <span className="text-[9px] uppercase font-mono block text-slate-400">جداول البيانات (Tables)</span>
+                        <span className="text-xs font-bold block mt-1">
+                          {supabaseStatus.tablesCreated ? '📦 الجداول مهيأة وجاهزة' : '⚠️ بانتظار تهيئة الجداول'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Instruction Box or Connection Success Message */}
+                    {supabaseStatus.isConnected && supabaseStatus.tablesCreated ? (
+                      <div className="bg-emerald-950/30 border border-emerald-500/20 rounded-lg p-3.5 text-right space-y-2">
+                        <div className="flex items-center gap-2 text-emerald-400 text-xs font-bold">
+                          <Check className="w-4 h-4" />
+                          <span>الربط السحابي كامل ومفعّل بنجاح!</span>
+                        </div>
+                        <p className="text-[11px] text-slate-300 leading-relaxed font-sans">
+                          أي تعديلات على الحسابات، منشورات المنتدى، الردود، أو سجلات الحماية والتدقيق يتم حفظها ومزامنتها لحظياً إلى استضافة سوبابيز (Supabase) السحابية. يمكنك استعراض الجداول مباشرة في لوحة تحكم Supabase!
+                        </p>
+                        <div className="grid grid-cols-3 gap-2 pt-1">
+                          <div className="bg-slate-950 border border-emerald-500/10 px-2 py-1 rounded text-center text-[10px] font-mono text-emerald-400">profiles</div>
+                          <div className="bg-slate-950 border border-emerald-500/10 px-2 py-1 rounded text-center text-[10px] font-mono text-emerald-400">forum_posts</div>
+                          <div className="bg-slate-950 border border-emerald-500/10 px-2 py-1 rounded text-center text-[10px] font-mono text-emerald-400">audit_logs</div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="bg-slate-950 border border-slate-850 rounded-lg p-4 space-y-3.5 text-right">
+                        <div className="space-y-1">
+                          <h6 className="text-xs font-bold text-amber-400 flex items-center gap-1.5">
+                            <AlertTriangle className="w-4 h-4 shrink-0" />
+                            <span>خطوات تفعيل الربط السحابي الحقيقي مع Supabase:</span>
+                          </h6>
+                          <ol className="list-decimal list-inside text-[11px] text-slate-400 leading-relaxed space-y-1.5 mt-2 pr-1">
+                            <li>ادخل إلى لوحة تحكم حسابك في <a href="https://supabase.com" target="_blank" rel="noopener noreferrer" className="text-emerald-400 underline">Supabase</a> وأنشئ مشروعاً جديداً.</li>
+                            <li>انسخ مفاتيح الربط الثلاثة وضَعْها في <strong>Secrets</strong> في قائمة الإعدادات الجانبية بـ AI Studio بالأسماء التالية:
+                              <ul className="list-disc list-inside mr-4 font-mono text-[10px] text-slate-300 mt-1 space-y-1">
+                                <li>SUPABASE_URL</li>
+                                <li>SUPABASE_ANON_KEY</li>
+                                <li>SUPABASE_SERVICE_ROLE_KEY</li>
+                              </ul>
+                            </li>
+                            <li>انسخ السكربت البرمجي أدناه بالكامل ثم افتح <strong>SQL Editor</strong> في لوحة تحكم مشروع سوبابيز، قُم بلصقه واضغط على <strong>Run</strong> لإنشاء الجداول المعتمدة تلقائياً.</li>
+                          </ol>
+                        </div>
+
+                        {/* SQL Script Viewer */}
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-slate-400 font-bold">سكربت إنشاء الجداول (Setup SQL Schema):</span>
+                            <button
+                              onClick={() => {
+                                navigator.clipboard.writeText(supabaseStatus.setupSql);
+                                setCopiedSql(true);
+                                setTimeout(() => setCopiedSql(false), 3000);
+                              }}
+                              className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-slate-950 font-extrabold rounded text-[10px] cursor-pointer transition-colors"
+                            >
+                              {copiedSql ? '✓ تم النسخ!' : 'نسخ سكربت SQL'}
+                            </button>
+                          </div>
+                          <pre className="bg-slate-900 border border-slate-800 p-3 rounded font-mono text-[10px] text-slate-300 max-h-[140px] overflow-y-auto ltr-pre text-left">
+                            {supabaseStatus.setupSql}
+                          </pre>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-center py-4 text-slate-500 text-xs italic">
+                    اضغط على زر التحديث لفحص حالة بوابة سوبابيز...
+                  </div>
+                )}
               </div>
             </div>
           )}

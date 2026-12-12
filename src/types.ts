@@ -2,6 +2,7 @@ export interface User {
   id: string;
   name: string;
   email: string;
+  phone?: string;
   role: 'Guest' | 'Student' | 'Instructor' | 'Teaching Assistant' | 'Content Reviewer' | 'Administrator' | 'Super Administrator';
   points: number;
   completedLessons: string[]; // lessonIds

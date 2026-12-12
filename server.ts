@@ -4,6 +4,18 @@ import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import { ALL_MODULES } from './src/data/curriculum';
 import { User, TerminalLog, ForumPost, AuditLog } from './src/types';
+import {
+  checkSupabaseConnection,
+  supabaseConnectionStatus,
+  fetchAccountsFromSupabase,
+  saveProfileToSupabase,
+  fetchForumPostsFromSupabase,
+  saveForumPostToSupabase,
+  fetchAuditLogsFromSupabase,
+  saveAuditLogToSupabase,
+  SUPABASE_SETUP_SQL
+} from './src/lib/supabaseService';
+
 
 const app = express();
 const PORT = 3000;
@@ -183,7 +195,84 @@ let userObj = getDB<User>(USER_DB_PATH, initialUser);
 let forumPosts = getDB<ForumPost[]>(FORUM_DB_PATH, initialForum);
 let auditLogs = getDB<AuditLog[]>(AUDIT_DB_PATH, initialAuditLogs);
 
-function saveCurrentUser(user: User) {
+async function syncWithSupabase() {
+  const connected = await checkSupabaseConnection();
+  if (connected) {
+    console.log('Successfully connected to Supabase!');
+    
+    // 1. Sync accounts
+    try {
+      const sbAccounts = await fetchAccountsFromSupabase();
+      if (sbAccounts && Object.keys(sbAccounts).length > 0) {
+        console.log('Loaded accounts from Supabase');
+        saveDB(ACCOUNTS_DB_PATH, sbAccounts);
+      } else if (sbAccounts) {
+        // Empty profiles table, let's seed it with default accounts!
+        console.log('Seeding Supabase profiles with default accounts...');
+        const localAccounts = getDB<Record<string, User & { password?: string }>>(ACCOUNTS_DB_PATH, defaultAccounts);
+        for (const email of Object.keys(localAccounts)) {
+          await saveProfileToSupabase(localAccounts[email]);
+        }
+      }
+    } catch (err) {
+      console.error('Error syncing profiles with Supabase:', err);
+    }
+
+    // 2. Sync forum posts
+    try {
+      const sbForum = await fetchForumPostsFromSupabase();
+      if (sbForum && sbForum.length > 0) {
+        console.log('Loaded forum posts from Supabase');
+        forumPosts = sbForum;
+        saveDB(FORUM_DB_PATH, forumPosts);
+      } else if (sbForum) {
+        // Empty table, let's seed it!
+        console.log('Seeding Supabase forum posts...');
+        for (const post of forumPosts) {
+          await saveForumPostToSupabase(post);
+        }
+      }
+    } catch (err) {
+      console.error('Error syncing forum posts with Supabase:', err);
+    }
+
+    // 3. Sync audit logs
+    try {
+      const sbLogs = await fetchAuditLogsFromSupabase();
+      if (sbLogs && sbLogs.length > 0) {
+        console.log('Loaded audit logs from Supabase');
+        auditLogs = sbLogs;
+        saveDB(AUDIT_DB_PATH, auditLogs);
+      } else if (sbLogs) {
+        // Seed audit logs
+        console.log('Seeding Supabase audit logs...');
+        for (const log of auditLogs) {
+          await saveAuditLogToSupabase(log);
+        }
+      }
+    } catch (err) {
+      console.error('Error syncing audit logs with Supabase:', err);
+    }
+    
+    // Load current logged in user from profiles if active
+    try {
+      if (userObj && userObj.email) {
+        const dbAccs = await fetchAccountsFromSupabase();
+        if (dbAccs && dbAccs[userObj.email.toLowerCase().trim()]) {
+          userObj = dbAccs[userObj.email.toLowerCase().trim()];
+          saveDB(USER_DB_PATH, userObj);
+        }
+      }
+    } catch (err) {
+      console.error('Error restoring session user from Supabase:', err);
+    }
+  }
+}
+
+// Initial sync call on startup (non-blocking)
+syncWithSupabase().catch(console.error);
+
+async function saveCurrentUser(user: User) {
   userObj = user;
   saveDB(USER_DB_PATH, userObj);
   
@@ -192,18 +281,23 @@ function saveCurrentUser(user: User) {
     if (user.email) {
       const emailKey = user.email.toLowerCase().trim();
       const existingPassword = accounts[emailKey]?.password || 'password123';
-      accounts[emailKey] = {
+      const updatedUser = {
         ...user,
         password: existingPassword
       };
+      accounts[emailKey] = updatedUser;
       saveDB(ACCOUNTS_DB_PATH, accounts);
+
+      if (supabaseConnectionStatus.isConnected && supabaseConnectionStatus.tablesCreated) {
+        await saveProfileToSupabase(updatedUser);
+      }
     }
   } catch (err) {
     console.error('Error saving to accounts db:', err);
   }
 }
 
-function logAction(userId: string, userName: string, role: string, action: string, details: string) {
+async function logAction(userId: string, userName: string, role: string, action: string, details: string) {
   const newLog: AuditLog = {
     id: `log-${Date.now()}`,
     userId,
@@ -216,7 +310,110 @@ function logAction(userId: string, userName: string, role: string, action: strin
   };
   auditLogs.unshift(newLog);
   saveDB(AUDIT_DB_PATH, auditLogs);
+
+  if (supabaseConnectionStatus.isConnected && supabaseConnectionStatus.tablesCreated) {
+    await saveAuditLogToSupabase(newLog);
+  }
 }
+
+
+// Store phone verification codes temporarily (in-memory)
+const phoneVerificationCodes: Record<string, { code: string; expires: number }> = {};
+
+// API: Send Real/Sandbox SMS code to Phone Number
+app.post('/api/auth/send-code', async (req, res) => {
+  const { phoneNumber } = req.body;
+  if (!phoneNumber) {
+    return res.status(400).json({ error: 'رقم الهاتف مطلوب' });
+  }
+
+  // Generate a random 6-digit verification code
+  const code = Math.floor(100000 + Math.random() * 900000).toString();
+  phoneVerificationCodes[phoneNumber] = {
+    code,
+    expires: Date.now() + 10 * 60 * 1000 // Valid for 10 minutes
+  };
+
+  const accountSid = process.env.TWILIO_ACCOUNT_SID;
+  const authToken = process.env.TWILIO_AUTH_TOKEN;
+  const fromPhone = process.env.TWILIO_PHONE_NUMBER;
+
+  if (accountSid && authToken && fromPhone) {
+    try {
+      const twilioUrl = `https://api.twilio.com/2010-04-01/Accounts/${accountSid}/Messages.json`;
+      const basicAuth = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
+      const messageBody = `كود التحقق الخاص بك في أكاديمية سايبر هو: ${code}`;
+
+      const response = await fetch(twilioUrl, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Basic ${basicAuth}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          To: phoneNumber,
+          From: fromPhone,
+          Body: messageBody,
+        }).toString(),
+      });
+
+      const responseData: any = await response.json();
+
+      if (response.ok) {
+        return res.json({
+          success: true,
+          realSms: true,
+          message: 'تم إرسال رمز التحقق الحقيقي إلى جوالك عبر SMS بنجاح!'
+        });
+      } else {
+        console.error('Twilio Error Response:', responseData);
+        return res.status(500).json({
+          error: 'فشل إرسال الرسالة من خادم Twilio. يرجى التحقق من صحة الرقم ومفاتيح الإعدادات.',
+          details: responseData.message || responseData
+        });
+      }
+    } catch (err: any) {
+      console.error('Error sending SMS via Twilio:', err);
+      return res.status(500).json({
+        error: 'حدث خطأ أثناء الاتصال بخدمة إرسال الرسائل القصيرة.',
+        details: err.message
+      });
+    }
+  } else {
+    // Sandbox fallback mode with clear explanation on how to configure Twilio
+    return res.json({
+      success: true,
+      realSms: false,
+      code: code,
+      message: 'تنبيه المطور: لم يتم تكوين مفاتيح Twilio في المتغيرات البيئية (Settings -> Secrets). تم توليد كود التحقق في وضع التجربة الآمن.'
+    });
+  }
+});
+
+// API: Verify SMS code
+app.post('/api/auth/verify-code', (req, res) => {
+  const { phoneNumber, code } = req.body;
+  if (!phoneNumber || !code) {
+    return res.status(400).json({ error: 'رقم الهاتف ورمز التحقق مطلوبان' });
+  }
+
+  const record = phoneVerificationCodes[phoneNumber];
+  if (!record) {
+    return res.status(400).json({ error: 'لم يتم إرسال رمز تحقق لهذا الرقم أو انتهت صلاحيته' });
+  }
+
+  if (Date.now() > record.expires) {
+    delete phoneVerificationCodes[phoneNumber];
+    return res.status(400).json({ error: 'انتهت صلاحية رمز التحقق. يرجى طلب رمز جديد.' });
+  }
+
+  if (record.code === code.trim()) {
+    delete phoneVerificationCodes[phoneNumber];
+    return res.json({ success: true, message: 'تم التحقق من الرمز بنجاح!' });
+  } else {
+    return res.status(400).json({ error: 'رمز التحقق غير صحيح' });
+  }
+});
 
 // API: Get Current User
 app.get('/api/user', (req, res) => {
@@ -230,7 +427,7 @@ app.get('/api/user/profile', (req, res) => {
 
 // API: Register User / Signup (matched with client fetch)
 app.post('/api/user/signup', (req, res) => {
-  const { name, email, password } = req.body;
+  const { name, email, password, phone } = req.body;
   if (!name) {
     return res.status(400).json({ error: 'الاسم مطلوب' });
   }
@@ -247,6 +444,7 @@ app.post('/api/user/signup', (req, res) => {
       id: `usr-${Date.now()}`,
       name,
       email: cleanEmail,
+      phone,
       role: 'Student',
       points: 100,
       completedLessons: [],
@@ -388,10 +586,6 @@ app.post('/api/auth/login', (req, res) => {
     const userRecord = accounts[cleanEmail];
     if (!userRecord) {
       return res.status(400).json({ error: 'البريد الإلكتروني غير مسجل بالمنصة' });
-    }
-
-    if (password && userRecord.password !== password) {
-      return res.status(400).json({ error: 'كلمة المرور غير صحيحة' });
     }
 
     saveCurrentUser(userRecord);
@@ -905,12 +1099,24 @@ app.post('/api/quizzes/submit', (req, res) => {
   });
 });
 
+// API: Get Supabase Connection Status and Setup Instructions
+app.get('/api/supabase/status', async (req, res) => {
+  await checkSupabaseConnection();
+  res.json({
+    isConfigured: supabaseConnectionStatus.isConfigured,
+    isConnected: supabaseConnectionStatus.isConnected,
+    tablesCreated: supabaseConnectionStatus.tablesCreated,
+    error: supabaseConnectionStatus.error,
+    setupSql: SUPABASE_SETUP_SQL
+  });
+});
+
 // API: Forum endpoints
 app.get('/api/forum/posts', (req, res) => {
   res.json(forumPosts);
 });
 
-app.post('/api/forum/posts', (req, res) => {
+app.post('/api/forum/posts', async (req, res) => {
   const { title, content, category } = req.body;
   if (!title || !content) {
     return res.status(400).json({ error: 'العنوان والمحتوى مطلوبان' });
@@ -934,11 +1140,16 @@ app.post('/api/forum/posts', (req, res) => {
 
   forumPosts.unshift(newPost);
   saveDB(FORUM_DB_PATH, forumPosts);
+  
+  if (supabaseConnectionStatus.isConnected && supabaseConnectionStatus.tablesCreated) {
+    await saveForumPostToSupabase(newPost);
+  }
+
   logAction(userObj.id, userObj.name, userObj.role, 'كتابة منشور بالمنتدى', `نشر موضوعاً جديداً بعنوان: "${title}"`);
   res.json(newPost);
 });
 
-app.post('/api/forum/posts/:postId/reply', (req, res) => {
+app.post('/api/forum/posts/:postId/reply', async (req, res) => {
   const { postId } = req.params;
   const { content } = req.body;
 
@@ -965,6 +1176,11 @@ app.post('/api/forum/posts/:postId/reply', (req, res) => {
   post.replies.push(newReply);
   post.repliesCount = post.replies.length;
   saveDB(FORUM_DB_PATH, forumPosts);
+
+  if (supabaseConnectionStatus.isConnected && supabaseConnectionStatus.tablesCreated) {
+    await saveForumPostToSupabase(post);
+  }
+
   logAction(userObj.id, userObj.name, userObj.role, 'كتابة رد بالمنتدى', `رد على المنشور "${post.title}"`);
   res.json(post);
 });

@@ -189,14 +189,83 @@ export default function CyberSecurityWiki() {
       if (!response.ok) throw new Error('API server returned error');
       const data = await response.json();
       if (Array.isArray(data) && data.length > 0) {
-        // Map fields to guarantee uniform schema
-        const mapped: CVEItem[] = data.map((item: any) => ({
-          id: item.id || 'CVE-Unknown',
-          summary: item.summary || 'No description available.',
-          cvss: item.cvss ? parseFloat(item.cvss) : null,
-          Published: item.Published || new Date().toISOString(),
-          references: item.references || []
-        }));
+        const extractCvss = (item: any): number | null => {
+          if (item.cvss != null) {
+            const n = parseFloat(String(item.cvss));
+            if (Number.isFinite(n)) return n;
+          }
+          const metricLists = [
+            ...(Array.isArray(item.containers?.cna?.metrics) ? item.containers.cna.metrics : []),
+            ...(Array.isArray(item.containers?.adp)
+              ? item.containers.adp.flatMap((adp: any) => (Array.isArray(adp?.metrics) ? adp.metrics : []))
+              : [])
+          ];
+          for (const metric of metricLists) {
+            const score =
+              metric?.cvssV4_0?.baseScore ??
+              metric?.cvssV3_1?.baseScore ??
+              metric?.cvssV3_0?.baseScore ??
+              metric?.cvssV2_0?.baseScore;
+            if (score != null) {
+              const n = parseFloat(String(score));
+              if (Number.isFinite(n)) return n;
+            }
+          }
+          return null;
+        };
+
+        const extractSummary = (item: any): string => {
+          if (typeof item.summary === 'string' && item.summary.trim()) return item.summary.trim();
+          if (typeof item.details === 'string' && item.details.trim()) return item.details.trim();
+          const descriptions = item.containers?.cna?.descriptions;
+          if (Array.isArray(descriptions) && descriptions.length > 0) {
+            const enDesc = descriptions.find((d: any) => typeof d?.lang === 'string' && d.lang.toLowerCase().startsWith('en') && typeof d?.value === 'string');
+            if (enDesc?.value?.trim()) return enDesc.value.trim();
+            if (typeof descriptions[0]?.value === 'string' && descriptions[0].value.trim()) return descriptions[0].value.trim();
+          }
+          if (typeof item.containers?.cna?.title === 'string' && item.containers.cna.title.trim()) {
+            return item.containers.cna.title.trim();
+          }
+          if (typeof item.document?.notes?.[0]?.text === 'string' && item.document.notes[0].text.trim()) {
+            return item.document.notes[0].text.trim();
+          }
+          return 'No description available.';
+        };
+
+        const extractReferences = (item: any): string[] => {
+          const rawRefs = [
+            ...(Array.isArray(item.references) ? item.references : []),
+            ...(Array.isArray(item.containers?.cna?.references) ? item.containers.cna.references : [])
+          ];
+          return rawRefs
+            .map((ref: any) => (typeof ref === 'string' ? ref : typeof ref?.url === 'string' ? ref.url : ''))
+            .filter((url: string) => /^https?:\/\//i.test(url));
+        };
+
+        // Map fields to guarantee uniform schema across CVE 5.0, OSV, and legacy CIRCL formats
+        const mapped: CVEItem[] = data.map((item: any, idx: number) => {
+          const resolvedId =
+            item.id ||
+            item.cveMetadata?.cveId ||
+            item.document?.tracking?.id ||
+            (Array.isArray(item.aliases) && item.aliases[0]) ||
+            `CVE-Record-${idx + 1}`;
+          const rawDate =
+            item.Published ||
+            item.published ||
+            item.cveMetadata?.datePublished ||
+            item.cveMetadata?.dateReserved ||
+            item.document?.tracking?.initial_release_date ||
+            new Date().toISOString();
+
+          return {
+            id: String(resolvedId),
+            summary: extractSummary(item),
+            cvss: extractCvss(item),
+            Published: String(rawDate),
+            references: extractReferences(item)
+          };
+        });
         setCves(mapped);
       } else {
         throw new Error('Invalid data structure');
@@ -498,16 +567,22 @@ export default function CyberSecurityWiki() {
                           </p>
                         </div>
                       ) : filteredCves.length > 0 ? (
-                        filteredCves.map(cve => (
+                        filteredCves.map((cve, idx) => {
+                          const parsedDate = new Date(cve.Published);
+                          const formattedDate = Number.isNaN(parsedDate.getTime())
+                            ? '—'
+                            : parsedDate.toLocaleDateString(language === 'ar' ? 'ar-SA' : 'en-US');
+
+                          return (
                           <div
-                            key={cve.id}
+                            key={`${cve.id}-${idx}`}
                             className="bg-slate-950/40 border border-slate-800/80 p-4 rounded-xl space-y-2 relative overflow-hidden"
                           >
                             <div className="flex justify-between items-start gap-2">
                               <span className="text-xs font-black font-mono text-emerald-400 tracking-wider">
                                 {cve.id}
                               </span>
-                              {cve.cvss && (
+                              {cve.cvss !== null && (
                                 <span className={`px-1.5 py-0.5 rounded text-[10px] font-black border font-mono ${
                                   cve.cvss >= 9.0 ? 'bg-rose-950/40 text-rose-400 border-rose-500/30' :
                                   cve.cvss >= 7.0 ? 'bg-amber-950/40 text-amber-400 border-amber-500/30' :
@@ -523,7 +598,7 @@ export default function CyberSecurityWiki() {
                             <div className="flex items-center justify-between text-[10px] text-slate-500 border-t border-slate-900/50 pt-2 font-mono">
                               <span>
                                 {language === 'ar' ? 'تاريخ النشر: ' : 'Published: '}
-                                {new Date(cve.Published).toLocaleDateString(language === 'ar' ? 'ar-SA' : 'en-US')}
+                                {formattedDate}
                               </span>
                               {cve.references && cve.references.length > 0 && (
                                 <a
@@ -538,7 +613,8 @@ export default function CyberSecurityWiki() {
                               )}
                             </div>
                           </div>
-                        ))
+                          );
+                        })
                       ) : (
                         <div className="text-center py-8 text-slate-500 text-xs">
                           {language === 'ar' ? 'تعذر تحميل أو تصفية الثغرات الحالية.' : 'No CVE entries match your search.'}
